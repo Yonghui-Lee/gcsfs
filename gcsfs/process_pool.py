@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import errno
 import mmap
 import multiprocessing
 import os
@@ -177,12 +178,19 @@ def _buffer_dir():
     return None  # the platform temporary directory
 
 
-def _reserve(fd, size):
-    """Allocates ``size`` bytes up front, so a full ``/dev/shm`` fails here."""
-    if hasattr(os, "posix_fallocate"):
-        os.posix_fallocate(fd, 0, size)
-    else:  # macOS
-        os.ftruncate(fd, size)
+def _reserve(fd, size, directory):
+    """Sizes the buffer file, failing fast if ``directory`` lacks the space.
+
+    Checking free space is much cheaper than allocating (and zeroing) every
+    page here on the event-loop thread. Workers still raise if the space runs
+    out while they write.
+    """
+    st = os.fstatvfs(fd)
+    if st.f_bavail * st.f_frsize < size:
+        raise OSError(
+            errno.ENOSPC, f"Not enough space for a {size}-byte read buffer", directory
+        )
+    os.ftruncate(fd, size)
 
 
 def _cleanup(pool, tmpdir, pid, wait=False):
@@ -308,7 +316,7 @@ class ProcessPoolFetcher:
         self._get_pool()
         fd, buffer_path = tempfile.mkstemp(dir=self._tmpdir)  # mode 0o600
         try:
-            _reserve(fd, total)
+            _reserve(fd, total, self._tmpdir)
             parts, owner, offsets, off = [], [], [], 0
             for i, (path, start, end) in enumerate(zip(paths, starts, ends)):
                 offsets.append(off)

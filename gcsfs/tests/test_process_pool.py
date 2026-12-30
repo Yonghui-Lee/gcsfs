@@ -1,6 +1,7 @@
 """Tests for GCSFileSystem(read_processes=N), the multi-process cat_ranges path."""
 
 import asyncio
+import errno
 import os
 import random
 import time
@@ -315,6 +316,21 @@ async def test_losing_backup_is_cancelled(fast_hedging):
     await asyncio.sleep(0.01)  # let the cancellation reach the pool's future
     assert fetcher.calls == 2
     assert queued_backup.cancelled()
+
+
+def test_reserve_fails_fast_without_space(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        process_pool.os,
+        "fstatvfs",
+        lambda fd: SimpleNamespace(f_bavail=1, f_frsize=4096),
+    )
+    fd = os.open(tmp_path / "buffer", os.O_RDWR | os.O_CREAT)
+    try:
+        with pytest.raises(OSError) as err:
+            process_pool._reserve(fd, 2**20, str(tmp_path))
+    finally:
+        os.close(fd)
+    assert err.value.errno == errno.ENOSPC
 
 
 def test_contiguous_stops_at_first_short_piece():
