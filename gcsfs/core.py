@@ -19,6 +19,7 @@ import threading
 import uuid
 import warnings
 import weakref
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from email import message_from_string
 from glob import has_magic
@@ -510,6 +511,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         Default read caching policy used by ``open()`` when ``cache_type`` is
         not passed per call (e.g., ``"adaptive"``, ``"readahead"``, ``"none"``).
         Can be overridden in ``open()``.
+    read_processes: int
+        Experimental, POSIX only. If greater than 0, ``cat_ranges`` fetches
+        ranges of standard (non-zonal) buckets in this many spawned worker
+        processes and returns each range as a ``memoryview`` instead of
+        ``bytes``. One process reads at most about one CPU core's worth of
+        HTTP traffic, because every request runs on its single event-loop
+        thread. Worker processes lift that limit for large reads such as
+        checkpoint loading. Defaults to 0 (off). See ``gcsfs.process_pool``.
     """
 
     scopes = {"read_only", "read_write", "full_control"}
@@ -539,6 +548,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         default_location=None,
         version_aware=False,
         cache_type=None,
+        read_processes=0,
         **kwargs,
     ):
         if cache_timeout is not None:
@@ -570,6 +580,18 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         self.requests_timeout = requests_timeout
         self.default_location = default_location
         self.version_aware = version_aware
+        if (
+            isinstance(read_processes, bool)
+            or not isinstance(read_processes, int)
+            or read_processes < 0
+        ):
+            raise ValueError(
+                f"read_processes must be a non-negative integer, got {read_processes!r}"
+            )
+        if read_processes and not hasattr(os, "pwrite"):
+            raise NotImplementedError("read_processes is not supported on Windows")
+        self.read_processes = read_processes
+        self._process_fetcher = None
         self._use_client_cert = _use_client_cert()
         self._use_mtls_endpoint = self._use_client_cert and _use_mtls_endpoint()
         self._ssl_context_task = None
@@ -1603,6 +1625,45 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         # to keep it separate because concurrency code path is still in an experimental phase.
         # Once concurrency code path is stabilized, we can remove this if-else condition.
         return await self._cat_file_sequential(path, start=start, end=end, **kwargs)
+
+    async def _cat_ranges(
+        self, paths, starts, ends, max_gap=None, on_error="return", **kwargs
+    ):
+        """Get the contents of byte ranges from one or more files.
+
+        With ``read_processes`` set, ranges with non-negative integer starts and
+        ends are fetched in worker processes, see ``gcsfs.process_pool``, and
+        returned as ``memoryview`` objects. Calls with ``max_gap`` or with
+        per-read keyword arguments (other than ``batch_size``, which the workers
+        don't need) use the default path.
+        """
+        if self.read_processes and max_gap is None and set(kwargs) <= {"batch_size"}:
+            if not isinstance(paths, list):
+                raise TypeError
+            range_starts = (
+                list(starts) if isinstance(starts, Iterable) else [starts] * len(paths)
+            )
+            range_ends = (
+                list(ends) if isinstance(ends, Iterable) else [ends] * len(paths)
+            )
+            if len(range_starts) != len(paths) or len(range_ends) != len(paths):
+                raise ValueError
+            if all(
+                isinstance(x, numbers.Integral) and x >= 0
+                for x in range_starts + range_ends
+            ):
+                if self._process_fetcher is None:
+                    from .process_pool import ProcessPoolFetcher
+
+                    self._process_fetcher = ProcessPoolFetcher(
+                        self, self.read_processes
+                    )
+                return await self._process_fetcher.cat_ranges(
+                    paths, range_starts, range_ends, on_error=on_error
+                )
+        return await super()._cat_ranges(
+            paths, starts, ends, max_gap=max_gap, on_error=on_error, **kwargs
+        )
 
     async def _getxattr(self, path, attr):
         """Get user-defined metadata attribute"""

@@ -242,6 +242,7 @@ Contents
    retries
    fuse
    Read Optimization: Prefetching <prefetcher>
+   multiprocess_reads
    telemetry
    release
    changelog

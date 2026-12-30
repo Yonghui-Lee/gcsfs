@@ -7,6 +7,13 @@ releasing in step with fsspec.
 Unreleased
 ----------
 
+* Add experimental ``read_processes`` option to ``GCSFileSystem``. With
+  ``read_processes=N``, ``cat_ranges`` on standard buckets fetches ranges in
+  ``N`` spawned worker processes that write into shared memory, and returns
+  ``memoryview`` objects. This lifts the one-core limit of the single
+  event-loop thread for large reads such as PyTorch checkpoint loading. See
+  :doc:`multiprocess_reads`.
+
 * ``get()`` / ``get_file()`` on Zonal/RCU buckets with ``consistency="crc32c"``
   now validates grown unfinalized downloads, and downloads whose metadata omits
   ``crc32c``, against the MRD stream's ``crc32c`` when
